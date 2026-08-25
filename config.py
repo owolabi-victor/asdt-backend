@@ -15,7 +15,7 @@ DEBUG = os.getenv("DEBUG", "false").lower() == "true"
 ENVIRONMENT = os.getenv("ENVIRONMENT", "development")
 
 # Database
-DATABASE_URL = os.getenv("DATABASE_URL", "postgresql://asdt:asdt-password@localhost:5432/asdt_db").strip()
+DATABASE_URL = os.getenv("DATABASE_URL", "postgresql://asdt:asdt-password@localhost:5432/asdt_db")
 DATABASE_ECHO = DEBUG
 
 # Redis
@@ -23,10 +23,7 @@ REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
 REDIS_CACHE_TTL = int(os.getenv("REDIS_CACHE_TTL", "3600"))
 
 # JWT & Security
-# .strip() because a value pasted into a hosting dashboard often carries a
-# trailing newline. HS256 treats that as a different key, and every token is
-# then rejected with a bare "Invalid token" that looks like a signing bug.
-SECRET_KEY = os.getenv("SECRET_KEY", "your-secret-key-change-in-production").strip()
+SECRET_KEY = os.getenv("SECRET_KEY", "your-secret-key-change-in-production")
 JWT_ALGORITHM = "HS256"
 JWT_EXPIRATION_HOURS = int(os.getenv("JWT_EXPIRATION_HOURS", "24"))
 ACCESS_TOKEN_EXPIRE_MINUTES = JWT_EXPIRATION_HOURS * 60

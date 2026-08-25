@@ -254,7 +254,12 @@ class SoilEstimator:
         Raises:
             ValueError: If model not trained or features don't match
         """
-        if not self.models or all(m.X_train_ is None for m in self.models.values()):
+        # An unfitted GaussianProcessRegressor has no X_train_ attribute at all,
+        # so getattr is required: a plain m.X_train_ raises AttributeError and
+        # takes down prediction for the parameters that ARE trained.
+        if not self.models or all(
+            getattr(m, "X_train_", None) is None for m in self.models.values()
+        ):
             raise ValueError(
                 f"Models not trained for cluster {self.cluster_id}. "
                 "Call train() first."
@@ -264,6 +269,10 @@ class SoilEstimator:
         
         for param in self.PARAMETERS:
             if param not in self.models:
+                continue
+            if getattr(self.models[param], "X_train_", None) is None:
+                # Model object exists but was never fitted - this cluster has no
+                # ground truth for that parameter. Skip rather than guess.
                 continue
             
             try:

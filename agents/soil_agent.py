@@ -160,17 +160,27 @@ class SoilAgent(BaseAgent):
 
             cluster_id = bid.recommendation.get("cluster_id")
 
-            # Call soil service
-            estimate = await estimate_soil_state(
-                cluster_id=cluster_id,
-                include_confidence_components=True,
-            )
+            # estimate_soil_state is synchronous and needs a session; prepare_bid
+            # opens one the same way. Awaiting it, or omitting db, made every
+            # execution fail before the estimate was ever produced.
+            from database.connection import SessionLocal
+
+            db = SessionLocal()
+            try:
+                estimate = estimate_soil_state(
+                    db,
+                    cluster_id=cluster_id,
+                    include_confidence_components=True,
+                )
+            finally:
+                db.close()
 
             execution_time_ms = (time.time() - start_time) * 1000
 
-            # Determine quality of output based on confidence
+            # The estimate uses camelCase keys; "confidence_score" always missed
+            # and silently defaulted reliability to 0.5.
             outcome_quality = (
-                estimate.get("confidence_score", 0.5)
+                estimate.get("confidenceScore", 0.5)
                 if estimate
                 else 0.0
             )

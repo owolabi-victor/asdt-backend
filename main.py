@@ -19,7 +19,7 @@ from config import (
 from database.connection import init_db, get_db, close_db
 
 # Import routers
-from routers import auth, farmers, calibration, harvest, soil, recommendations, drought, financial, sync, extension, ussd
+from routers import auth, farmers, calibration, harvest, soil, recommendations, drought, financial, sync, extension, ussd, agents
 
 # Configure logging
 logging.basicConfig(
@@ -182,6 +182,7 @@ app.include_router(financial.router)
 app.include_router(sync.router)
 app.include_router(extension.router)
 app.include_router(ussd.router)
+app.include_router(agents.router)
 
 
 # ============================================================================

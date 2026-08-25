@@ -18,6 +18,14 @@ from config import (
 
 logger = logging.getLogger(__name__)
 
+# How far back an estimate may draw on readings. Matches the sensor_freshness
+# confidence component, which decays linearly to zero at this age.
+SENSOR_WINDOW_HOURS = 72
+
+# A 1 Hz node produces ~260k readings in 72 hours. The estimate only needs a
+# representative sample, and an unbounded query would stall the request.
+MAX_READINGS_PER_ESTIMATE = 5000
+
 
 class SoilEstimationService:
     """Service for three-stage soil state estimation using GP models"""
@@ -71,9 +79,8 @@ class SoilEstimationService:
                 logger.warning(f"No sensor data available for cluster {cluster_id}")
                 return self._default_estimate(cluster_id, timestamp)
             
-            # STAGE 2: GP Model Inference
-            # TODO: Implement actual GP inference
-            # For now, return placeholder with confidence scores
+            # STAGE 2: GP model inference
+            gp_estimates = self._run_gp_inference(cluster_id, sensor_data, timestamp)
             
             # STAGE 3: Confidence Scoring
             confidence_components = self._compute_confidence_components(
@@ -88,8 +95,9 @@ class SoilEstimationService:
                 "estimateID": str(uuid4()),
                 "clusterID": str(cluster_id),
                 "timestamp": timestamp,
-                "moisture": self._get_parameter_estimate(sensor_data, "moisture"),
-                "moistureStdDev": None,
+                "moisture": gp_estimates.get("moisture", {}).get(
+                    "mean", self._get_parameter_estimate(sensor_data, "moisture")),
+                "moistureStdDev": gp_estimates.get("moisture", {}).get("std"),
                 "nitrogen": self._get_parameter_estimate(sensor_data, "nitrogen"),
                 "nitrogenStdDev": None,
                 "phosphorus": self._get_parameter_estimate(sensor_data, "phosphorus"),
@@ -123,15 +131,37 @@ class SoilEstimationService:
         - TIER_3/TIER_4: Use local buffer data
         """
         try:
-            # TODO: Query sensor_readings table for:
-            # - clusterID = cluster_id (via join through sensor_nodes)
-            # - timestamp >= (timestamp - 72 hours)
-            # - isOnline = true
-            # - Order by timestamp DESC
-            
-            sensor_data = []
-            # Placeholder: return empty list for now
-            return sensor_data
+            from database import models
+
+            window_start = timestamp - timedelta(hours=SENSOR_WINDOW_HOURS)
+
+            readings = (
+                self.db.query(models.SensorReading)
+                .filter(
+                    models.SensorReading.cluster_id == str(cluster_id),
+                    models.SensorReading.timestamp >= window_start,
+                    models.SensorReading.timestamp <= timestamp,
+                )
+                .order_by(models.SensorReading.timestamp.desc())
+                .limit(MAX_READINGS_PER_ESTIMATE)
+                .all()
+            )
+
+            # Confidence scoring needs the age of the freshest reading, so the
+            # timestamp travels with each record rather than being discarded.
+            return [
+                {
+                    "nodeID": r.node_id,
+                    "timestamp": r.timestamp,
+                    "moisture": r.moisture,
+                    "nitrogen": r.nitrogen,
+                    "phosphorus": r.phosphorus,
+                    "potassium": r.potassium,
+                    "pH": r.pH,
+                    "temperature": r.temperature,
+                }
+                for r in readings
+            ]
         except Exception as e:
             logger.error(f"Failed to ingest sensor data: {e}")
             return []
@@ -198,7 +228,10 @@ class SoilEstimationService:
             else:
                 satellite_availability = 0.0
         else:
-            satellite_availability = 0.0
+            # None, not 0.0: this deployment has no satellite feed at all, which
+            # is different from having one that is stale. A missing input should
+            # widen uncertainty, not force overall confidence to zero.
+            satellite_availability = None
         
         # Component 3: Model Calibration Quality (from active model version)
         model_calibration_quality = self._get_model_calibration_quality(cluster_id)
@@ -215,28 +248,36 @@ class SoilEstimationService:
         
         If any component is 0.0, return 0.0 (all components required)
         """
-        values = [
-            components.get("sensor_freshness", 0.0),
-            components.get("satellite_availability", 0.0),
-            components.get("model_calibration_quality", 0.0),
-        ]
-        
-        # If any component is zero, return zero
-        if any(v == 0.0 for v in values):
+        # None means the input does not exist in this deployment and is excluded
+        # from the mean. A present-but-zero component still forces zero, because
+        # that is a real measurement of "this input is useless right now".
+        available = [v for v in (
+            components.get("sensor_freshness"),
+            components.get("satellite_availability"),
+            components.get("model_calibration_quality"),
+        ) if v is not None]
+
+        if not available:
             return 0.0
-        
-        # Harmonic mean: n / (sum(1/x_i))
-        n = len(values)
-        harmonic_mean = n / sum(1.0 / v for v in values if v > 0)
-        
+        if any(v == 0.0 for v in available):
+            return 0.0
+
+        harmonic_mean = len(available) / sum(1.0 / v for v in available)
         return min(1.0, max(0.0, harmonic_mean))
     
     def _get_oldest_reading_age(self, sensor_data: List[Dict]) -> float:
         """Get age of oldest reading in hours"""
         if not sensor_data:
             return SENSOR_FRESHNESS_MAX_HOURS
-        # TODO: Implement actual timestamp comparison
-        return 0.0  # Placeholder
+
+        # Freshness is about the NEWEST reading: a node that reported a minute
+        # ago is fresh regardless of how far back its history runs.
+        stamps = [r["timestamp"] for r in sensor_data if r.get("timestamp")]
+        if not stamps:
+            return SENSOR_FRESHNESS_MAX_HOURS
+
+        age = (datetime.utcnow() - max(stamps)).total_seconds() / 3600.0
+        return max(0.0, age)
     
     def _get_satellite_age(self, satellite_data: Dict) -> float:
         """Get age of satellite observation in hours"""
@@ -260,15 +301,69 @@ class SoilEstimationService:
             logger.error(f"Failed to get model calibration quality: {e}")
             return 0.0
     
+    def _run_gp_inference(
+        self,
+        cluster_id: UUID,
+        sensor_data: List[Dict],
+        timestamp: datetime,
+    ) -> Dict[str, Dict[str, float]]:
+        """
+        Run the trained Gaussian Process for this cluster.
+
+        Returns {parameter: {"mean": float, "std": float}} for every parameter the
+        cluster has a trained model for. A GP gives a posterior standard
+        deviation as well as a mean, which is the point of using one here: the
+        estimate carries its own uncertainty instead of a bare number.
+
+        Falls back to an empty dict when no model has been trained, so the
+        caller degrades to the sensor mean rather than failing.
+        """
+        try:
+            from models_ml.soil_estimator import SoilEstimatorFactory
+
+            estimator = SoilEstimatorFactory.get_estimator(cluster_id)
+            if not estimator.load(version="latest"):
+                logger.info(f"No trained model for cluster {cluster_id}; using sensor means")
+                return {}
+
+            # Features must match training: seconds since the series began, plus
+            # time of day as a sine/cosine pair so midnight and 23:59 are close.
+            reference = min(r["timestamp"] for r in sensor_data)
+            seconds = (timestamp - reference).total_seconds()
+            tod = timestamp.hour * 3600 + timestamp.minute * 60 + timestamp.second
+            X = np.array([[seconds,
+                           np.sin(2 * np.pi * tod / 86400),
+                           np.cos(2 * np.pi * tod / 86400)]])
+
+            predictions = estimator.predict(X, return_std=True)
+
+            out: Dict[str, Dict[str, float]] = {}
+            for parameter, value in predictions.items():
+                if isinstance(value, tuple):
+                    mean, std = value
+                    out[parameter] = {"mean": float(mean[0]), "std": float(std[0])}
+                else:
+                    out[parameter] = {"mean": float(value[0]), "std": None}
+
+            logger.info(f"GP inference for {cluster_id}: {list(out)}")
+            return out
+
+        except Exception as exc:
+            logger.error(f"GP inference failed for cluster {cluster_id}: {exc}")
+            return {}
+
     def _get_parameter_estimate(self, sensor_data: List[Dict], parameter: str) -> Optional[float]:
         """Get mean estimate for a soil parameter from sensor data"""
         if not sensor_data:
             return None
         
-        values = [reading.get(parameter) for reading in sensor_data if parameter in reading]
-        if values:
-            return float(np.mean([v for v in values if v is not None]))
-        return None
+        # Filter Nones BEFORE averaging: np.mean([]) returns nan, which then
+        # travels through the estimate as a number and is far worse than a null.
+        values = [reading.get(parameter) for reading in sensor_data]
+        values = [v for v in values if v is not None]
+        if not values:
+            return None
+        return float(np.mean(values))
     
     def _default_estimate(self, cluster_id: UUID, timestamp: datetime) -> Dict:
         """Return default (zero-confidence) estimate when data unavailable"""
@@ -295,12 +390,24 @@ class SoilEstimationService:
 
 
 # Module-level convenience function for compatibility
-def estimate_soil_state(db: Session, cluster_id: UUID, timestamp: datetime = None) -> Dict:
+def estimate_soil_state(
+    db: Session,
+    cluster_id: UUID,
+    timestamp: datetime = None,
+    include_confidence_components: bool = True,
+) -> Dict:
     """
     Convenience function to estimate soil state.
-    Creates SoilEstimationService instance and calls estimate_soil_state method.
+
+    include_confidence_components controls whether the per-component confidence
+    breakdown travels with the estimate. SoilAgent asks for it so a bid can be
+    justified; a plain dashboard read does not need it.
     """
     if timestamp is None:
         timestamp = datetime.utcnow()
-    service = SoilEstimationService(db)
-    return service.estimate_soil_state(cluster_id, timestamp)
+    estimate = SoilEstimationService(db).estimate_soil_state(cluster_id, timestamp)
+
+    if not include_confidence_components:
+        estimate.pop("confidenceComponents", None)
+
+    return estimate

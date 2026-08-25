@@ -12,10 +12,10 @@ import asyncio
 from agents.base_agent import BaseAgent, Bid, ContractResult
 from services.recommendation_service import (
     generate_recommendation,
-    format_for_ussd,
+    RecommendationService,
     RECOMMENDATION_TEMPLATES,
 )
-from config import AGRO_ECOLOGICAL_ZONES, UNIT_CONVERSION
+from config import AGRO_ECOLOGICAL_ZONES, UNIT_CONVERSIONS
 
 logger = logging.getLogger(__name__)
 
@@ -287,7 +287,12 @@ class FarmerAgent(BaseAgent):
                     rec_text = top_rec["text"]
 
                     # Format for USSD if needed
-                    ussd_screens = format_for_ussd(rec_text, max_screens=3)
+                    # format_for_ussd is a method on RecommendationService, not a
+                    # module-level function; importing it as one made this whole
+                    # module unimportable.
+                    ussd_screens = RecommendationService(db).format_for_ussd(
+                        rec_text, max_screens=3
+                    )
 
                     # Store recommendation in database
                     rec = models.Recommendation(
