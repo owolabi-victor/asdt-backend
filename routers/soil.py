@@ -191,3 +191,30 @@ async def get_sensor_readings(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Could not fetch readings: {e}",
         )
+
+@router.get("/twin/{cluster_id}")
+async def get_live_twin_state(
+    cluster_id: str,
+    db: Session = Depends(get_db),
+) -> dict:
+    """
+    Compute a twin state estimate now, from the readings currently in the
+    database.
+
+    Distinct from /estimate/{cluster_id}, which serves previously persisted
+    SoilStateEstimate rows. Nothing writes that table yet, so it reports
+    "no estimates available" even when the twin is perfectly capable of
+    producing one. This endpoint runs the Gaussian Process on demand.
+    """
+    from services.soil_service import SoilEstimationService
+
+    try:
+        return SoilEstimationService(db).estimate_soil_state(
+            cluster_id, datetime.utcnow()
+        )
+    except Exception as e:
+        logger.error(f"Live twin estimate failed for {cluster_id}: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Twin estimate failed: {e}",
+        )
