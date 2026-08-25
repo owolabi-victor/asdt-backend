@@ -1,0 +1,19 @@
+# Render blueprint for the ASDT backend.
+#
+# The database is NOT defined here: Render's free Postgres expires after 90
+# days. Neon's free tier does not, so DATABASE_URL is set as a secret pointing
+# at Neon instead.
+services:
+  - type: web
+    name: asdt-backend
+    runtime: docker
+    dockerfilePath: ./Dockerfile.deploy
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: DATABASE_URL
+        sync: false          # set in the dashboard, from Neon
+      - key: SECRET_KEY
+        generateValue: true
+      - key: ENVIRONMENT
+        value: production

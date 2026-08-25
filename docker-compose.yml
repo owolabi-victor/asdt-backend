@@ -1,0 +1,183 @@
+version: '3.8'
+
+services:
+  # ============================================================================
+  # DATABASE - PostgreSQL with PostGIS
+  # ============================================================================
+  postgres:
+    image: postgis/postgis:16-3.3
+    container_name: asdt-postgres
+    environment:
+      POSTGRES_USER: asdt
+      POSTGRES_PASSWORD: asdt_password
+      POSTGRES_DB: asdt_db
+      POSTGRES_INITDB_ARGS: "-c max_connections=100"
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./database/migrations/001_initial_schema.sql:/docker-entrypoint-initdb.d/001_initial_schema.sql
+      - ./database/migrations/002_add_calibration_and_harvest.sql:/docker-entrypoint-initdb.d/002_add_calibration_and_harvest.sql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U asdt"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - asdt-network
+
+  # ============================================================================
+  # CACHE - Redis
+  # ============================================================================
+  redis:
+    image: redis:7-alpine
+    container_name: asdt-redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - asdt-network
+
+  # ============================================================================
+  # MESSAGE BROKER - Mosquitto MQTT
+  # ============================================================================
+  mosquitto:
+    image: eclipse-mosquitto:2
+    container_name: asdt-mosquitto
+    ports:
+      - "1883:1883"
+      - "8883:8883"
+      - "9001:9001"
+    volumes:
+      - ./mosquitto/mosquitto.conf:/mosquitto/config/mosquitto.conf
+      - ./mosquitto/certs:/mosquitto/certs:ro
+      - mosquitto_data:/mosquitto/data
+      - mosquitto_log:/mosquitto/log
+    healthcheck:
+      test: ["CMD", "mosquitto_sub", "-h", "localhost", "-t", "test", "-C", "1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - asdt-network
+
+  # ============================================================================
+  # FASTAPI BACKEND
+  # ============================================================================
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+    container_name: asdt-api
+    environment:
+      ENVIRONMENT: development
+      DEBUG: "true"
+      DATABASE_URL: postgresql://asdt:asdt_password@postgres:5432/asdt_db
+      REDIS_URL: redis://redis:6379/0
+      MQTT_BROKER: mosquitto
+      MQTT_PORT: "8883"
+      CELERY_BROKER_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/0
+      SECRET_KEY: dev-secret-key-change-in-production
+      CONSENT_SECRET_KEY: consent-secret-key-change
+      AFRICAS_TALKING_API_KEY: ${AFRICAS_TALKING_API_KEY:-sandbox}
+      AFRICAS_TALKING_USERNAME: ${AFRICAS_TALKING_USERNAME:-sandbox}
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      mosquitto:
+        condition: service_healthy
+    volumes:
+      - ./:/app
+      - /tmp/asdt_uploads:/tmp/asdt_uploads
+      - /tmp/asdt_models:/tmp/asdt_models
+    command: uvicorn main:app --host 0.0.0.0 --port 8000 --reload
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    networks:
+      - asdt-network
+
+  # ============================================================================
+  # CELERY WORKER - Background Task Processing
+  # ============================================================================
+  celery-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+    container_name: asdt-celery-worker
+    environment:
+      ENVIRONMENT: development
+      DEBUG: "true"
+      DATABASE_URL: postgresql://asdt:asdt_password@postgres:5432/asdt_db
+      REDIS_URL: redis://redis:6379/0
+      MQTT_BROKER: mosquitto
+      MQTT_PORT: "8883"
+      CELERY_BROKER_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/0
+      COPERNICUS_CLIENT_ID: ${COPERNICUS_CLIENT_ID:-}
+      COPERNICUS_CLIENT_SECRET: ${COPERNICUS_CLIENT_SECRET:-}
+    depends_on:
+      - postgres
+      - redis
+      - mosquitto
+    volumes:
+      - ./:/app
+      - /tmp/asdt_uploads:/tmp/asdt_uploads
+      - /tmp/asdt_models:/tmp/asdt_models
+    command: celery -A workers.celery_tasks worker --loglevel=info --concurrency=4
+    networks:
+      - asdt-network
+
+  # ============================================================================
+  # CELERY BEAT - Scheduled Task Scheduler
+  # ============================================================================
+  celery-beat:
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+    container_name: asdt-celery-beat
+    environment:
+      ENVIRONMENT: development
+      DEBUG: "true"
+      DATABASE_URL: postgresql://asdt:asdt_password@postgres:5432/asdt_db
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/0
+    depends_on:
+      - postgres
+      - redis
+      - mosquitto
+    volumes:
+      - ./:/app
+      - /tmp/asdt_uploads:/tmp/asdt_uploads
+      - /tmp/asdt_models:/tmp/asdt_models
+    command: celery -A workers.celery_tasks beat --loglevel=info
+    networks:
+      - asdt-network
+
+volumes:
+  postgres_data:
+    driver: local
+  redis_data:
+    driver: local
+  mosquitto_data:
+    driver: local
+  mosquitto_log:
+    driver: local
+
+networks:
+  asdt-network:
+    driver: bridge
