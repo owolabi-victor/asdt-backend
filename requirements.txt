@@ -1,3 +1,7 @@
+# NOT used by the deployment image - see requirements-deploy.txt.
+# Kept for reference only. These pins are unsatisfiable as written:
+#   celery[redis]==5.3.4 requires redis<5.0.0, but redis==5.0.1 is pinned.
+# The deploy image installs only what the import chain actually needs.
 fastapi==0.104.1
 uvicorn[standard]==0.24.0
 sqlalchemy==2.0.23
