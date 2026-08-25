@@ -145,3 +145,49 @@ async def get_soil_estimate_history(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=str(e),
         )
+
+@router.get("/readings/{cluster_id}")
+async def get_sensor_readings(
+    cluster_id: str,
+    limit: int = 500,
+    db: Session = Depends(get_db),
+) -> List[dict]:
+    """
+    Raw sensor readings for a cluster, newest first.
+
+    Distinct from /history, which serves saved twin estimates. This is the
+    measured series - what the node actually reported - and is what a monitoring
+    dashboard should plot.
+    """
+    try:
+        from database import models
+
+        readings = (
+            db.query(models.SensorReading)
+            .filter(models.SensorReading.cluster_id == cluster_id)
+            .order_by(models.SensorReading.timestamp.desc())
+            .limit(min(limit, 5000))
+            .all()
+        )
+
+        # Oldest first so a chart reads left to right without the client sorting.
+        return [
+            {
+                "timestamp": r.timestamp.isoformat(),
+                "nodeID": r.node_id,
+                "moisture": r.moisture,
+                "temperature": r.temperature,
+                "nitrogen": r.nitrogen,
+                "phosphorus": r.phosphorus,
+                "potassium": r.potassium,
+                "pH": r.pH,
+            }
+            for r in reversed(readings)
+        ]
+
+    except Exception as e:
+        logger.error(f"Failed to fetch readings for {cluster_id}: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Could not fetch readings: {e}",
+        )
