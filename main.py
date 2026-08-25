@@ -7,6 +7,7 @@ from fastapi import FastAPI, Depends, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 import logging
+import os
 from datetime import datetime
 
 from config import (
@@ -40,15 +41,22 @@ app = FastAPI(
 # CORS CONFIGURATION
 # ============================================================================
 
+# Origins come from ALLOWED_ORIGINS (comma separated) so a deployed dashboard can
+# be permitted without a code change. The previous list appended `None` whenever
+# DEBUG was false, which is not a valid origin, and paired "*" with
+# allow_credentials=True, which browsers reject outright.
+_origins = [
+    o.strip()
+    for o in os.getenv(
+        "ALLOWED_ORIGINS",
+        "http://localhost:3000,http://localhost:5173,http://localhost:8081",
+    ).split(",")
+    if o.strip()
+]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:3000",
-        "http://localhost:8081",
-        "https://localhost:3000",
-        "https://localhost:8081",
-        "*" if DEBUG else None,
-    ],
+    allow_origins=_origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
